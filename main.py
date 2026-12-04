@@ -6,16 +6,20 @@ files exist) and writes {"ranked": [...]} to /output/<id>.out.
 
 Method: a ridge regression fitted on the 12 public practice snapshots
 predicts each eligible game's future 30-day visits as a log-multiplier of
-its recent (spike-clipped, trimmed) daily level.  The multiplier model
-uses the recent growth rate, the cleanliness of the log-linear growth
-fit, the favourite/session quality signals and the week-level drift.
-A game's breakout probability is the normal tail probability that its
-predicted visits reach 100,000.  The week kind (quiet / normal / viral /
-no-breakout) is estimated from the platform-wide drift of established
-games and the share of growing small games; it sets how many picks to
-emit and forces an empty list for a no-breakout week.  The list length
-maximises the expected weighted score under the competition's scoring
-formula.  Only standard-library code; fully deterministic.
+its recent (spike-clipped, trimmed) daily level, measured over the days
+since the game launched, so a launch's pre-release zeros do not zero
+out its level.  The multiplier model uses the recent growth rate, the
+cleanliness of the log-linear growth fit, the favourite/session quality
+signals and the week-level drift; growth rates are winsorised at
+0.8/day, since an unclipped recent-growth rate lets a two-day-old
+launch look explosively growing.  A game's breakout probability is the
+normal tail probability that its predicted visits reach 100,000.  The
+week kind (quiet / normal / viral / no-breakout) is estimated from the
+platform-wide drift of established games and the share of growing small
+games; it sets how many picks to emit and forces an empty list for a
+no-breakout week.  The list length maximises the expected weighted
+score under the competition's scoring formula.  Only standard-library
+code; fully deterministic.
 """
 
 import glob
@@ -89,13 +93,20 @@ def _game_features(g):
     v = g.get("visits", 0)
     n = len(d)
     dc = _clip_series(d)
-    last3 = sorted(dc[-3:])
-    if len(last3) >= 2:
-        rec3c = (last3[0] + last3[1]) / 2.0
-    elif last3:
-        rec3c = float(last3[0])
-    else:
+    # Recent level: the trimmed mean of the last three days the game
+    # actually existed.  Days before launch are zeros, not zero-visit
+    # days; counting them made a launch's recent level 0 (a one-day-old
+    # game scored p ~= 0 whatever its launch day), even though such
+    # launches break out far more often than established games.
+    first_nz = next((i for i, x in enumerate(d) if x > 0), None)
+    if first_nz is None:
         rec3c = 0.0
+    else:
+        last3 = sorted(dc[first_nz:][-3:])
+        if len(last3) >= 2:
+            rec3c = (last3[0] + last3[1]) / 2.0
+        else:
+            rec3c = float(last3[0])
     lvlc = _median(dc[-7:])
     prev = d[-7:-1] if n >= 2 else []
     prevmed = _median(prev) if prev else lvlc
@@ -182,6 +193,16 @@ def _week_type(w):
 
 
 def _predict_p(f, wf):
+    # r3 is a per-day log growth rate; like the slopes below it is
+    # winsorised at 0.8/day.  Unclipped, a two-day-old launch scores
+    # r3 ~= log(level)/3 ~= 2.3 because its "prior three days" are
+    # pre-launch zeros, so every big launch day looked like explosive
+    # growth and outranked established growers.
+    r3 = f["r3"]
+    if r3 < -0.2:
+        r3 = -0.2
+    elif r3 > 0.8:
+        r3 = 0.8
     s = f["slope"]
     if s < -0.2:
         s = -0.2
@@ -200,7 +221,7 @@ def _predict_p(f, wf):
     if sl > 3.0:
         sl = 3.0
     x = [
-        f["r3"],
+        r3,
         sp,
         math.log(f["dsr"]),
         f["nz"] / 14.0,
